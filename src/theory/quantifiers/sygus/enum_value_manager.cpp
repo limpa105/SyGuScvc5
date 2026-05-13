@@ -53,6 +53,31 @@ EnumValueManager::EnumValueManager(Env& env,
 
 EnumValueManager::~EnumValueManager() {}
 
+
+void EnumValueManager::setBodyAssumption(Node a)
+{
+  d_bodyAssump = a;
+
+  Trace("sygus-assump") << "[EVM] setBodyAssumption isNull="
+                        << a.isNull() << "\n";
+
+  // Push to callback immediately if it exists
+  if (d_secd != nullptr)
+  {
+    d_secd->setBodyAssumption(a);
+    Trace("sygus-assump") << "[EVM] pushed to callback\n";
+  }
+
+  // Push to enumerator if it already exists
+  SygusEnumerator* se = dynamic_cast<SygusEnumerator*>(d_evg.get());
+  if (se != nullptr)
+  {
+    se->setBodyAssumption(a);
+    Trace("sygus-assump") << "[EVM] pushed to enumerator\n";
+  }
+}
+
+
 Node EnumValueManager::getEnumeratedValue(bool& activeIncomplete)
 {
   Trace("sygus-engine-debug2") << "get enumerated value " << d_enum << " "

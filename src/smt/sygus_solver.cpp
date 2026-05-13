@@ -150,6 +150,104 @@ void SygusSolver::declareSynthFun(Node fn,
 }
 
 
+void SygusSolver::computeTerminalImplications(Node id)
+{
+  if (d_terminalImpliesComputed)
+  {
+    return;
+  }
+  d_terminalImpliesComputed = true;
+  d_terminalImplies.clear();
+
+  auto itg = d_blockingGrammars.find(id);
+  auto itt = d_blockingTopNts.find(id);
+  if (itg == d_blockingGrammars.end() || itt == d_blockingTopNts.end())
+  {
+    return;
+  }
+
+  NodeManager* nm = nodeManager();
+  SygusGrammar& g = itg->second;
+
+  std::vector<Node> terminals;
+  for (const Node& nt : g.getNtSyms())
+  {
+    for (const Node& r : g.getRulesFor(nt))
+    {
+      if (r.getType().isBoolean())
+      {
+        terminals.push_back(r);
+      }
+    }
+  }
+
+  auto applyToCallArgs = [&](Node n) -> Node {
+    Node formals = quantifiers::SygusUtils::getOrMkSygusArgumentList(id);
+    if (formals.isNull() || d_callArgs.empty())
+    {
+      return Node::null();
+    }
+
+    std::vector<Node> vars(formals.begin(), formals.end());
+    if (vars.size() != d_callArgs.size())
+    {
+      return Node::null();
+    }
+
+    return rewrite(n.substitute(
+        vars.begin(), vars.end(), d_callArgs.begin(), d_callArgs.end()));
+  };
+
+  auto implies = [&](Node a, Node b) -> bool {
+    Node aa = applyToCallArgs(a);
+    Node bb = applyToCallArgs(b);
+
+    if (aa.isNull() || bb.isNull()
+        || !aa.getType().isBoolean()
+        || !bb.getType().isBoolean())
+    {
+      return false;
+    }
+
+    Node imp = nm->mkNode(Kind::IMPLIES, aa, bb);
+    if (!d_bodyAssump.isNull())
+    {
+      imp = nm->mkNode(Kind::IMPLIES, d_bodyAssump, imp);
+    }
+
+    Node q = nm->mkNode(Kind::FORALL, d_boundVars, imp);
+    q = nm->mkNode(Kind::FORALL, d_universe, q);
+    Node query = nm->mkNode(Kind::NOT, q);
+
+    std::unique_ptr<SolverEngine> se;
+    initializeSygusSubsolver(se, d_smtSolver.getAssertions());
+    se->assertFormula(query);
+    return se->checkSat().getStatus() == Result::UNSAT;
+  };
+
+  for (const Node& a : terminals)
+  {
+    for (const Node& b : terminals)
+    {
+      if (a != b && implies(a, b))
+      {
+        d_terminalImplies[a].insert(b);
+      }
+    }
+  }
+
+  Trace("failed-debug") << "Terminal implication map:\n";
+  for (const auto& p : d_terminalImplies)
+  {
+    Trace("failed-debug") << "  " << p.first << " => ";
+    for (const Node& q : p.second)
+    {
+      Trace("failed-debug") << q << " ";
+    }
+    Trace("failed-debug") << "\n";
+  }
+}
+
 void SygusSolver::assertSygusConstraint(Node n, bool isAssume)
 {
   if (n.getKind() == Kind::AND)
@@ -191,11 +289,22 @@ std::vector<Node> SygusSolver::getSygusConstraints() const
   return listToVector(d_sygusConstraints);
 }
 
-
 Node SygusSolver::getBodyAssumption() const
 {
-  return d_bodyAssump;
+  if (!d_bodyAssump.isNull())
+  {
+    return d_bodyAssump;
+  }
+  if (d_sygusAssumps.empty())
+  {
+    return Node::null();
+  }
+
+  NodeManager* nm = nodeManager();
+  std::vector<Node> assumps = listToVector(d_sygusAssumps);
+  return nm->mkAnd(assumps);
 }
+
 
 std::vector<Node> SygusSolver::getSygusAssumptions() const
 {
@@ -432,105 +541,209 @@ void SygusSolver::consumeNewFailedSynthSolutions()
 }
 
 
+
+
 bool SygusSolver::checkimpliedFailedSolution(Node id, Node candidate)
 {
   NodeManager* nm = nodeManager();
+  Trace("termination") << d_impliedFailedSolutions.size() << "\n";
+
+  bool skipImpliedStore = false;
+  if (candidate == nm->mkConst(true) || candidate == nm->mkConst(false)){
+    return false;
+  }
 
   if (d_prevSolutions.empty())
   {
     Trace("failed-debug") << "No previous solutions available\n";
-    d_impliedFailedSolutions.push_back(candidate);
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
     return false;
   }
 
   if (d_callArgs.empty())
   {
     Trace("failed-debug") << "No call args available for implied-failed check\n";
-    d_impliedFailedSolutions.push_back(candidate);
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
     return false;
   }
 
   if (d_boundVars.isNull() || d_universe.isNull())
   {
     Trace("failed-debug") << "Bound variable lists not initialized yet\n";
-    d_impliedFailedSolutions.push_back(candidate);
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
     return false;
   }
 
-  // -----------------------------
-  // 1) Apply latest accepted solution to the call args
-  // -----------------------------
-  Node lastSol = d_prevSolutions[d_prevSolutions.size()-1];
-  Node lastApplied = lastSol;
-  if (lastSol.getKind() == Kind::LAMBDA)
+  if (id.isNull())
   {
-    std::vector<Node> children;
-    children.push_back(lastSol);
-    children.insert(children.end(), d_callArgs.begin(), d_callArgs.end());
-    lastApplied = rewrite(nm->mkNode(Kind::APPLY_UF, children));
+    Trace("failed-debug") << "Null synth function id\n";
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
+    return false;
   }
 
-  // -----------------------------
-  // 2) Put candidate in the same variable space as d_callArgs
-  // -----------------------------
-  Node candApplied = candidate;
-
-  if (candidate.getKind() == Kind::LAMBDA)
+  Node formals = quantifiers::SygusUtils::getOrMkSygusArgumentList(id);
+  if (formals.isNull())
   {
-    std::vector<Node> children;
-    children.push_back(candidate);
-    children.insert(children.end(), d_callArgs.begin(), d_callArgs.end());
-    candApplied = rewrite(nm->mkNode(Kind::APPLY_UF, children));
+    Trace("failed-debug") << "No synth formals found for " << id << "\n";
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
+    return false;
   }
-  else
+
+  std::vector<Node> vars(formals.begin(), formals.end());
+  if (vars.size() != d_callArgs.size())
   {
-    // candidate is usually a grammar body like (CoveredBy x y),
-    // where x,y are the synth function formal arguments.
-    if (id.isNull())
+    Trace("failed-debug")
+        << "Arity mismatch in implied-failed check: "
+        << "formals=" << vars.size() << " callArgs=" << d_callArgs.size()
+        << "\n";
+    if (!skipImpliedStore)
     {
-      Trace("failed-debug") << "Null synth function id\n";
       d_impliedFailedSolutions.push_back(candidate);
-      return false;
     }
+    return false;
+  }
 
-    Node formals = quantifiers::SygusUtils::getOrMkSygusArgumentList(id);
-    if (formals.isNull())
+  auto applyToCallArgs = [&](Node n) -> Node {
+    if (n.getKind() == Kind::LAMBDA)
     {
-      Trace("failed-debug") << "No synth formals found for " << id << "\n";
-      d_impliedFailedSolutions.push_back(candidate);
-      return false;
+      std::vector<Node> children;
+      children.push_back(n);
+      children.insert(children.end(), d_callArgs.begin(), d_callArgs.end());
+      return rewrite(nm->mkNode(Kind::APPLY_UF, children));
     }
+    Node ret =
+        n.substitute(vars.begin(), vars.end(), d_callArgs.begin(), d_callArgs.end());
+    return rewrite(ret);
+  };
 
-    std::vector<Node> vars(formals.begin(), formals.end());
-    if (vars.size() != d_callArgs.size())
+  auto makeClosedImplicationQuery = [&](Node lhsApplied, Node rhsApplied) -> Node {
+    Node imp = nm->mkNode(Kind::IMPLIES, lhsApplied, rhsApplied);
+    Node guarded = imp;
+    if (!d_bodyAssump.isNull())
+    {
+      guarded = nm->mkNode(Kind::IMPLIES, d_bodyAssump, imp);
+    }
+    Node q = nm->mkNode(Kind::FORALL, d_boundVars, guarded);
+    q = nm->mkNode(Kind::FORALL, d_universe, q);
+    return nm->mkNode(Kind::NOT, q);
+  };
+
+  auto checkClosedImplication = [&](Node lhsApplied, Node rhsApplied) -> Result {
+    if (!lhsApplied.getType().isBoolean() || !rhsApplied.getType().isBoolean())
     {
       Trace("failed-debug")
-          << "Arity mismatch in implied-failed check: "
-          << "formals=" << vars.size() << " callArgs=" << d_callArgs.size() << "\n";
-      d_impliedFailedSolutions.push_back(candidate);
+          << "Non-Boolean terms in implication check:\n"
+          << "  lhsApplied = " << lhsApplied << " : " << lhsApplied.getType() << "\n"
+          << "  rhsApplied = " << rhsApplied << " : " << rhsApplied.getType() << "\n";
+      return Result(Result::UNKNOWN, UnknownExplanation::UNKNOWN_REASON);
+    }
+
+    Node query = makeClosedImplicationQuery(lhsApplied, rhsApplied);
+    std::unique_ptr<SolverEngine> se;
+    initializeSygusSubsolver(se, d_smtSolver.getAssertions());
+    se->assertFormula(query);
+    return se->checkSat();
+  };
+
+  auto getTermSize = [&](Node root) -> size_t {
+    std::vector<Node> stack;
+    stack.push_back(root);
+    size_t sz = 0;
+    while (!stack.empty())
+    {
+      Node cur = stack.back();
+      stack.pop_back();
+      sz++;
+      for (const Node& c : cur)
+      {
+        stack.push_back(c);
+      }
+    }
+    return sz;
+  };
+
+  auto noteImpliedFailedPatterns = [&](Node candRaw, Node xRaw) -> bool {
+    auto itg = d_blockingGrammars.find(id);
+    auto itt = d_blockingTopNts.find(id);
+    if (itg == d_blockingGrammars.end() || itt == d_blockingTopNts.end())
+    {
+      Trace("failed-debug") << "No blocking grammar/top NT for " << id << "\n";
       return false;
     }
 
-    candApplied = candidate.substitute(vars.begin(), vars.end(), d_callArgs.begin(), d_callArgs.end());
-    candApplied = rewrite(candApplied);
-  }
+    SygusGrammar& g = itg->second;
+    const std::vector<Node>& nts = g.getNtSyms();
+    if (nts.size() < 2)
+    {
+      Trace("failed-debug") << "Expected at least F,C nonterminals for " << id << "\n";
+      return false;
+    }
 
-  // -----------------------------
-  // 3) Sanity check
-  // -----------------------------
+    Node C = nts[1];
+
+    if (!candRaw.getType().isInstanceOf(C.getType())
+        || !xRaw.getType().isInstanceOf(C.getType()))
+    {
+      Trace("failed-debug")
+          << "Candidate/x not compatible with C in implied pattern:\n"
+          << "  candidate = " << candRaw << " : " << candRaw.getType() << "\n"
+          << "  x         = " << xRaw << " : " << xRaw.getType() << "\n"
+          << "  C         = " << C << " : " << C.getType() << "\n";
+      return false;
+    }
+
+    Node clause = nm->mkNode(Kind::OR, candRaw, C);
+    Node rule1 = nm->mkNode(Kind::AND, clause, xRaw);
+    Node rule2 = nm->mkNode(Kind::AND, xRaw, clause);
+
+    Trace("failed-debug")
+        << "Adding implied-failed blocking patterns for " << id << ":\n"
+        << "  " << rule1 << "\n"
+        << "  " << rule2 << "\n";
+
+    std::map<Node, Node> reject1;
+    reject1[id] = rule1;
+    bool changed1 = noteFailedSynthSolution(reject1);
+
+    std::map<Node, Node> reject2;
+    reject2[id] = rule2;
+    bool changed2 = noteFailedSynthSolution(reject2);
+
+    return changed1 || changed2;
+  };
+
+  Node lastSol = d_prevSolutions[d_prevSolutions.size() - 1];
+  Node lastApplied = applyToCallArgs(lastSol);
+  Node candApplied = applyToCallArgs(candidate);
+
   if (!lastApplied.getType().isBoolean() || !candApplied.getType().isBoolean())
   {
     Trace("failed-debug")
         << "Non-Boolean terms in implied-failed check:\n"
         << "  lastApplied = " << lastApplied << " : " << lastApplied.getType() << "\n"
         << "  candApplied = " << candApplied << " : " << candApplied.getType() << "\n";
-    d_impliedFailedSolutions.push_back(candidate);
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
     return false;
   }
 
-  // -----------------------------
-  // 4) Build implication query
-  // -----------------------------
   Node implication;
   if (options().quantifiers.sygusBounds == options::SygusBounds::LB)
   {
@@ -543,7 +756,10 @@ bool SygusSolver::checkimpliedFailedSolution(Node id, Node candidate)
   else
   {
     Trace("failed-debug") << "Unknown sygus bound mode\n";
-    d_impliedFailedSolutions.push_back(candidate);
+    if (!skipImpliedStore)
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
     return false;
   }
 
@@ -562,9 +778,82 @@ bool SygusSolver::checkimpliedFailedSolution(Node id, Node candidate)
   strengthCheck->assertFormula(novelty);
   Result r = strengthCheck->checkSat();
 
+  bool doCnfLb =
+      options().quantifiers.sygusGrammarForm == options::SygusGrammarForm::CNF
+      && options().quantifiers.sygusBounds == options::SygusBounds::LB;
+
+  size_t candSize = getTermSize(candidate);
+  bool allowExpensivePatternAdd = doCnfLb && candSize <= 7;
+
+  if (allowExpensivePatternAdd )
+  {
+    Trace("failed-debug") << "CHECKING to add to ors" << candidate << "\n";
+    for (const Node& x : d_impliedFailedSolutions)
+    {
+      if (getTermSize(x)<= 5){
+        continue;
+      }
+      if (x == candidate)
+      {
+        continue;
+      }
+      if (x == nm->mkConst(true) || x == nm->mkConst(false))
+      {
+        continue;
+      }
+
+      Node xApplied = applyToCallArgs(x);
+      if (!xApplied.getType().isBoolean())
+      {
+        Trace("failed-debug")
+            << "Skipping stored implied-failed solution with non-Boolean applied type: "
+            << xApplied << " : " << xApplied.getType() << "\n";
+        continue;
+      }
+
+      bool implied = false;
+
+      if (candApplied == xApplied)
+      {
+        Trace("failed-debug")
+            << "Candidate " << candApplied
+            << " syntactically matches stored failed term " << xApplied << "\n";
+        implied = true;
+      }
+      else
+      {
+        Result rx = checkClosedImplication(candApplied, xApplied);
+        if (rx.getStatus() == Result::UNSAT)
+        {
+          Trace("failed-debug")
+              << "Candidate " << candApplied
+              << " implies stored failed term " << xApplied << "\n";
+          implied = true;
+        }
+      }
+
+      if (implied && allowExpensivePatternAdd)
+      {
+        noteImpliedFailedPatterns(candidate, x);
+      }
+    }
+  } else 
+    Trace("failed-debug") << "TOO BIG" << candSize << "\n";
+
+  if (!skipImpliedStore)
+  {
+    if (std::find(d_impliedFailedSolutions.begin(),
+                  d_impliedFailedSolutions.end(),
+                  candidate) == d_impliedFailedSolutions.end())
+    {
+      d_impliedFailedSolutions.push_back(candidate);
+    }
+  }
+
   if (r.getStatus() == Result::SAT)
   {
-     Trace("failed-debug") << "Candidate" << candApplied << "is NOT implied by" << lastApplied << "\n";
+    // Trace("failed-debug") << "Candidate " << candApplied
+    //                       << " is NOT implied by " << lastApplied << "\n";
 
     std::map<Node, Node> quickRejects;
     quickRejects[id] = candidate;
@@ -585,69 +874,14 @@ bool SygusSolver::checkimpliedFailedSolution(Node id, Node candidate)
 
   if (r.getStatus() == Result::UNSAT)
   {
-
-    // add a check here to check if 
-    // best => prev 
-    // exists x s.t prev and not best 
-    // if does not exits then also note failed solutions 
-
-    Node separation;
-  if (options().quantifiers.sygusBounds == options::SygusBounds::LB)
-  {
-    separation = nm->mkNode(Kind::AND,
-                           lastApplied,
-                           nm->mkNode(Kind::NOT, candApplied));
-  }
-  else
-  {
-    separation = nm->mkNode(Kind::AND,
-                           candApplied,
-                           nm->mkNode(Kind::NOT, lastApplied));
+    // Trace("failed-debug") << "Candidate " << candApplied
+    //                       << " is implied by " << lastApplied << "\n";
+    return false;
   }
 
-  Node sepGuarded = separation;
-  if (!d_bodyAssump.isNull())
-  {
-    sepGuarded = nm->mkNode(Kind::AND, d_bodyAssump, separation);
-  }
-
-  Node sepQuery = nm->mkNode(Kind::EXISTS, d_boundVars, sepGuarded);
-  sepQuery = nm->mkNode(Kind::EXISTS, d_universe, sepQuery);
-
-  std::unique_ptr<SolverEngine> sepCheck;
-  initializeSygusSubsolver(sepCheck, d_smtSolver.getAssertions());
-  sepCheck->assertFormula(sepQuery);
-  Result r_sep = sepCheck->checkSat();
-
-  if (r_sep.getStatus() == Result::UNSAT)
-  {
-    Trace("failed-debug")
-        << "Candidate " << candApplied
-        << " is equivalent to (or indistinguishable from) "
-        << lastApplied << ", marking as failed\n";
-
-    std::map<Node, Node> quickRejects;
-    quickRejects[id] = candidate;
-
-    noteFailedSynthSolution(quickRejects);
-  }
-  else
-  {
-    Trace("failed-debug")
-        << "Candidate " << candApplied
-        << " is strictly stronger than " << lastApplied << "\n";
-  }
-
-  d_impliedFailedSolutions.push_back(candidate);
+  Trace("failed-debug") << "Implied-failed check returned unknown\n";
   return false;
 }
-
-  //Trace("failed-debug") << "Implied-failed check returned unknown\n";
-  d_impliedFailedSolutions.push_back(candidate);
-  return false;
-}
-
-
 
 void SygusSolver::debugPrintNewFailedSynthSolutions()
 {
@@ -1211,6 +1445,7 @@ while (true)
         // foundNovel = true;
         d_boundVars = boundVars;
         d_universe = universe;
+        computeTerminalImplications(sol_map.begin()->first);
     }
 
 
@@ -1255,40 +1490,40 @@ Result nr = StrengthCheck->checkSat();
         
         // Checking if it is equivalent to the old check
 
-      Node equality = nm->mkConst(true);
-        if (options().quantifiers.sygusBounds
-          == options::SygusBounds::LB)
-      {
-        Node imp = nm->mkNode(Kind::IMPLIES, 
-        newApplied,
-        oldSols[oldSols.size()-1]);
-        Node notimp = nm->mkNode(Kind::NOT,
-        imp);
-        Node notimpasump = nm->mkNode(Kind::IMPLIES,
-        d_bodyAssump, notimp);
-        equality= nm->mkNode(Kind::EXISTS, 
-        boundVars, notimpasump);
-      }    else if (options().quantifiers.sygusBounds
-              == options::SygusBounds::UB) {
-        Node imp = nm->mkNode(Kind::IMPLIES, 
-        oldSols[oldSols.size()-1],
-        newApplied);
-        Node notimp = nm->mkNode(Kind::NOT,
-        imp);
-        Node notimpasump = nm->mkNode(Kind::IMPLIES,
-        d_bodyAssump, notimp);
-        equality= nm->mkNode(Kind::EXISTS, 
-        boundVars, notimpasump);
+    //   Node equality = nm->mkConst(true);
+    //     if (options().quantifiers.sygusBounds
+    //       == options::SygusBounds::LB)
+    //   {
+    //     Node imp = nm->mkNode(Kind::IMPLIES, 
+    //     newApplied,
+    //     oldSols[oldSols.size()-1]);
+    //     Node notimp = nm->mkNode(Kind::NOT,
+    //     imp);
+    //     Node notimpasump = nm->mkNode(Kind::IMPLIES,
+    //     d_bodyAssump, notimp);
+    //     equality= nm->mkNode(Kind::EXISTS, 
+    //     boundVars, notimpasump);
+    //   }    else if (options().quantifiers.sygusBounds
+    //           == options::SygusBounds::UB) {
+    //     Node imp = nm->mkNode(Kind::IMPLIES, 
+    //     oldSols[oldSols.size()-1],
+    //     newApplied);
+    //     Node notimp = nm->mkNode(Kind::NOT,
+    //     imp);
+    //     Node notimpasump = nm->mkNode(Kind::IMPLIES,
+    //     d_bodyAssump, notimp);
+    //     equality= nm->mkNode(Kind::EXISTS, 
+    //     boundVars, notimpasump);
    
-    }
-    std::unique_ptr<SolverEngine> EqualityCheck;
-    initializeSygusSubsolver(EqualityCheck, d_smtSolver.getAssertions());
-    EqualityCheck->assertFormula(equality);
-    Result nrr = EqualityCheck->checkSat();
+    // }
+    // std::unique_ptr<SolverEngine> EqualityCheck;
+    // initializeSygusSubsolver(EqualityCheck, d_smtSolver.getAssertions());
+    // EqualityCheck->assertFormula(equality);
+    // Result nrr = EqualityCheck->checkSat();
     std::map<Node, Node> QuickRejects;
     QuickRejects[sol_map.begin()->first] = newSol;
-    if (nrr.getStatus() == Result::SAT) {
-      Trace("novelty") << "we got confirmed better" << newApplied << "\n" ;
+    // if (nrr.getStatus() == Result::SAT) {
+    //   Trace("novelty") << "we got confirmed better" << newApplied << "\n" ;
 
       d_prevSolutions.push_back(newSol);
       foundNovel = true;
@@ -1319,91 +1554,30 @@ Result nr = StrengthCheck->checkSat();
         }
       
 
-    for (auto it = d_impliedFailedSolutions.begin();
-     it != d_impliedFailedSolutions.end(); )
-    {
-        Node& candidate = *it;
-
-
-        novelty = nm->mkConst(true);
-        if (options().quantifiers.sygusBounds
-          == options::SygusBounds::LB)
-      {
-        Node imp = nm->mkNode(Kind::IMPLIES, 
-        newApplied,
-        candidate);
-        Node conj = nm->mkNode(Kind::IMPLIES,
-        d_bodyAssump, 
-        imp);
-        Node forall = nm->mkNode(Kind::FORALL, 
-        boundVars, conj);
-        forall = nm->mkNode(Kind::FORALL, 
-        universe, forall);
-        novelty = nm->mkNode(Kind::NOT, forall);
-      }    else if (options().quantifiers.sygusBounds
-              == options::SygusBounds::UB) {
-        Node imp = nm->mkNode(Kind::IMPLIES, 
-        candidate,
-        newApplied);
-        Node conj = nm->mkNode(Kind::IMPLIES,
-        d_bodyAssump, 
-        imp);
-        Node forall = nm->mkNode(Kind::FORALL, 
-        boundVars, conj);
-        forall = nm->mkNode(Kind::FORALL, 
-        universe, forall);
-        novelty = nm->mkNode(Kind::NOT, forall);
-        }
-        std::unique_ptr<SolverEngine> ImpliedCheck;
-        initializeSygusSubsolver(ImpliedCheck, d_smtSolver.getAssertions());
-        ImpliedCheck->assertFormula(novelty);
-        Result nrrr = ImpliedCheck->checkSat();
-        if (nrrr.getStatus() == Result::SAT) {
-            // erase returns the next valid iterator
-            QuickRejects[sol_map.begin()->first] = candidate;
-            it = d_impliedFailedSolutions.erase(it);
-             if (options().quantifiers.sygusGrammarForm
-                  == options::SygusGrammarForm::CNF &&  options().quantifiers.sygusBounds
-                  == options::SygusBounds::LB)
-              {
-                    noteFailedSynthSolution(QuickRejects);
-              }
-              if (options().quantifiers.sygusGrammarForm
-                  == options::SygusGrammarForm::DNF &&  options().quantifiers.sygusBounds
-                  == options::SygusBounds::UB)
-              {
-                    noteFailedSynthSolution(QuickRejects);
-              }
-        } else {
-
-            ++it;
-        }
-    }
 
    break;
     
 
-    }
-    else if (nrr.getStatus() == Result::UNSAT) {
-       if (options().quantifiers.sygusGrammarForm
-            == options::SygusGrammarForm::CNF &&  options().quantifiers.sygusBounds
-            == options::SygusBounds::LB)
-        {
-              noteFailedSynthSolution(QuickRejects);
-        }
-        if (options().quantifiers.sygusGrammarForm
-            == options::SygusGrammarForm::DNF &&  options().quantifiers.sygusBounds
-            == options::SygusBounds::UB)
-        {
-              noteFailedSynthSolution(QuickRejects);
-        }
-      r = d_subsolver->checkSat();
-      continue;
+    //}
+    // else if (nrr.getStatus() == Result::UNSAT) {
+    //    if (options().quantifiers.sygusGrammarForm
+    //         == options::SygusGrammarForm::CNF &&  options().quantifiers.sygusBounds
+    //         == options::SygusBounds::LB)
+    //     {
+    //           noteFailedSynthSolution(QuickRejects);
+    //     }
+    //     if (options().quantifiers.sygusGrammarForm
+    //         == options::SygusGrammarForm::DNF &&  options().quantifiers.sygusBounds
+    //         == options::SygusBounds::UB)
+    //     {
+    //           noteFailedSynthSolution(QuickRejects);
+    //     }
+    //   r = d_subsolver->checkSat();
+    //   continue;
 
-    } else {
-       AlwaysAssert(false) << "we got unknown on second novelty check this is bad!";
+    // } else {
+    //    AlwaysAssert(false) << "we got unknown on second novelty check this is bad!";
 
-    }
     }
     else if (nr.getStatus() == Result::SAT)
     {

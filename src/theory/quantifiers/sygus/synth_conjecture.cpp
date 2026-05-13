@@ -869,7 +869,9 @@ void SynthConjecture::ppNotifyConjecture(Node q)
 bool SynthConjecture::getEnumeratedValues(std::vector<Node>& n,
                                           std::vector<Node>& v,
                                           bool& activeIncomplete)
+
 {
+  
   Trace("sygus-engine-debug") << "getEnumeratedValues" << std::endl;
   std::vector<Node> ncheck = n;
   n.clear();
@@ -909,10 +911,16 @@ Node SynthConjecture::getBodyAssumption() const
 
 EnumValueManager* SynthConjecture::getEnumValueManagerFor(Node e)
 {
+  if (d_parentSolver != nullptr )
+  {
+    d_bodyAssump = d_parentSolver->getBodyAssumption();
+    Trace("sygus-assump") << "Refresh body assumption for enumerator "  << d_bodyAssump << "\n";
+  }
   std::map<Node, std::unique_ptr<EnumValueManager>>::iterator it =
       d_enumManager.find(e);
   if (it != d_enumManager.end())
   {
+    it->second->setBodyAssumption(d_bodyAssump);
     return it->second.get();
   }
   // otherwise, allocate it

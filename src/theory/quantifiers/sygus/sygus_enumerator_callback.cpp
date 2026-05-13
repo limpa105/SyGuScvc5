@@ -253,11 +253,17 @@ bool SygusEnumeratorCallback::addTerm(const Node& n,
     }
 
     Node closedQuery = full;
+    Trace("sygus-assump") << "assumpNorm.isNull() = " << assumpNorm.isNull() << "\n";
+      if (!assumpNorm.isNull())
+      {
+        Trace("sygus-assump") << "assumpNorm = " << assumpNorm << "\n";
+      }
     if (!bvars.empty())
     {
       Node bvl = nm->mkNode(Kind::BOUND_VAR_LIST, bvars);
       closedQuery = nm->mkNode(Kind::EXISTS, bvl, full);
     }
+    //Trace("sygus-assump") << "  closedQuery = " << closedQuery << "\n";
 
     // ------------------------------------------------------------
     // SMT check

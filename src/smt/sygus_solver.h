@@ -75,6 +75,7 @@ class SygusSolver : protected EnvObj
   void consumeNewFailedSynthSolutions();
   bool checkimpliedFailedSolution(Node id, Node candidate);
   void refreshBlockingGrammarTypes();
+  void computeTerminalImplications(Node id);
 
   std::unordered_map<Node, SygusGrammar> d_blockingGrammars;
   std::unordered_map<Node, Node> d_blockingTopNts;
@@ -86,6 +87,10 @@ class SygusSolver : protected EnvObj
 
 
   Node getBodyAssumption() const;
+
+
+  std::map<Node, std::set<Node>> d_terminalImplies;
+  bool d_terminalImpliesComputed = false;
 
 
 
