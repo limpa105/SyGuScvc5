@@ -707,7 +707,7 @@ bool SynthConjecture::doCheck()
    
     if (d_parentSolver != nullptr)
     {
-      d_parentSolver->checkimpliedFailedSolution(d_quant[0][0], failedBuiltin[0]);
+      //d_parentSolver->checkimpliedFailedSolution(d_quant[0][0], failedBuiltin[0]);
       //d_parentSolver->d_impliedFailedSolutions.push_back(failedBuiltin[0]);
       Trace("failed-debug") << "Noting failed solutions\n";
       if (options().quantifiers.sygusGrammarForm
@@ -718,7 +718,7 @@ bool SynthConjecture::doCheck()
       }
       if (options().quantifiers.sygusGrammarForm
           == options::SygusGrammarForm::CNF &&  options().quantifiers.sygusBounds
-          == options::SygusBounds::UB)
+          == options::SygusBounds::LB)
       {
             d_parentSolver->noteFailedSynthSolution(failedMap);
       }

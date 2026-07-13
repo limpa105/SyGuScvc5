@@ -66,16 +66,77 @@ class SygusSolver : protected EnvObj
   ~SygusSolver();
 
 
+struct CubeClauseInfo
+{
+  Node clause;
+  std::set<uint64_t> survivors;
+};
+
+
    std::vector<Node> d_impliedFailedSolutions;
 
 
+   Node mkClauseFromLiteralMask(const std::vector<Node>& literals,
+                             uint64_t litMask);
+bool cubeMaskSatisfiesLiteral(const std::vector<Node>& atoms,
+                              uint64_t cubeMask,
+                              Node lit);
+bool cubeMaskSatisfiesClause(const std::vector<Node>& atoms,
+                             uint64_t cubeMask,
+                             Node clause);
+Node simplifyCnfByDroppingImpliedClauses(Node body);
+std::map<std::pair<Node, Node>, bool> d_cubeImpCache;
+Node simplifyFormulaFixpoint(Node body);
 
+bool cubeTermImplies(Node lhs, Node rhs);
+Node simplifyOrClauseByImplication(Node clause);
+Node simplifyAndCnfByImplication(Node body);
+bool checkSynthUpperBoundByCubes(SynthResult& sr);
+Node extractAntecedentFromSygusConstraint(Node fn, Node n);
+Node extractAntecedentForSynthFun(Node fn);
+void minimizeDnfDisjuncts(std::vector<Node>& disjuncts);
+   bool checkSynthByCubes(SynthResult& sr);
+    bool collectCubeAtoms(Node fn, std::vector<Node>& atoms);
+    Node substituteFormalsToCallArgs(Node fn, Node n);
+    Result cubeExists(Node cube);
+    Result cubeAndNotGoalExists(Node cube, Node goal);
+    Node mkCubeFromMask(const std::vector<Node>& atoms, uint64_t mask);
+    Node minimizeGoodCube(const std::vector<Node>& lits, Node goal);
+
+    Result cubeAndGoalExists(Node cube, Node goal);
+  Node mkBlockingClauseFromMask(const std::vector<Node>& atoms, uint64_t mask);
+  Node solveUpperBoundByCubes(Node fn,
+                              Node goal,
+                              const std::vector<Node>& atoms);
+
+  bool addGoalImpliedTerminalPatterns(Node id, Node goal);
+
+  bool goalImpliesCandidate(Node id, Node goal, Node candidate);
+
+
+  bool addTopLevelBlockingPattern(Node id, Node p);
+
+  bool terminalImpliesUnderAssumptions(Node id, Node terminal, Node rhs);
+
+  bool terminalContradictsGoal(Node id, Node terminal, Node goal);
+
+  bool addBadTerminalBlockingPatterns(Node id, Node bad);
+
+  bool containsSynthFunCall(Node n, Node fn);
+
+  Node extractGoalFromSygusConstraint(Node fn, Node n);
+
+  Node extractGoalForSynthFun(Node fn);
+
+  bool addGoalContradictingTerminalBlocks(Node id, Node goal);
   void initializeBlockingGrammar(Node fn, TypeNode blockingSygusType);
   bool noteFailedSynthSolution(const std::map<Node, Node>& solMap);
   void consumeNewFailedSynthSolutions();
   bool checkimpliedFailedSolution(Node id, Node candidate);
   void refreshBlockingGrammarTypes();
   void computeTerminalImplications(Node id);
+  std::pair<std::vector<Node>, std::vector<Node>>
+  lookupTerminalImplications(Node n);
 
   std::unordered_map<Node, SygusGrammar> d_blockingGrammars;
   std::unordered_map<Node, Node> d_blockingTopNts;
@@ -88,9 +149,19 @@ class SygusSolver : protected EnvObj
 
   Node getBodyAssumption() const;
 
+  bool extractCallArgsForSynthFun(Node fn);
 
-  std::map<Node, std::set<Node>> d_terminalImplies;
+  bool solutionImplies(Node id, Node lhs, Node rhs);
+
+  bool addFailedSolutionMinimalPatterns(Node id, Node sol);
+
+
+  std::map<Node, std::unordered_set<Node>> d_terminalImplies;
+  std::map<Node, std::unordered_set<Node>> d_terminalImpliedBy;
   bool d_terminalImpliesComputed = false;
+  bool addRuleToBlockingNt(Node id, Node nt, Node rule);
+
+  bool addImpliedPatternRules(Node id, Node sol);
 
 
 
