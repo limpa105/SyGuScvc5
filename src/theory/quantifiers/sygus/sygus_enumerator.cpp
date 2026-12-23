@@ -122,6 +122,14 @@ Trace("sygus-block") << "SE::init step H EXIT\n";
   d_etype = d_enum.getType();
   Assert(d_etype.isDatatype());
   Assert(d_etype.getDType().isSygus());
+  {
+    // the dead-subterm check needs the type of the complete candidates
+    auto* secTop = dynamic_cast<SygusEnumeratorCallback*>(d_sec);
+    if (secTop != nullptr)
+    {
+      secTop->setEnumStartType(d_etype);
+    }
+  }
   d_tlEnum = getMasterEnumForType(d_etype);
   d_abortSize = options().datatypes.sygusAbortSize;
   d_fpDirty = true;

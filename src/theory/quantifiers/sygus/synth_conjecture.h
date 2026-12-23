@@ -84,6 +84,12 @@ class SynthConjecture : protected EnvObj
   smt::SygusSolver* d_parentSolver;
 
   void setSygusSolver(smt::SygusSolver* ss);
+  /**
+   * A candidate was refuted by evaluation on a stored counterexample point
+   * (Cegis::addEvalLemmas), so the verifier never saw it. Forward it to the
+   * parent SygusSolver like a verifier failure (CVC5_SYGUS_EVAL_FAIL).
+   */
+  void noteFailedByEvaluation(const std::vector<Node>& candidateValues);
   /** do syntax-guided enumerative check
    *
    * This is step 2(a) of Figure 3 of Reynolds et al CAV 2015.

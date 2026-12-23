@@ -38,6 +38,14 @@
 #include "theory/rewriter.h"
 #include "theory/smt_engine_subsolver.h"
 #include "smt/sygus_solver.h"
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <random>
+#include <sstream>
 
 using namespace cvc5::internal::kind;
 using namespace std;
@@ -45,6 +53,187 @@ using namespace std;
 namespace cvc5::internal {
 namespace theory {
 namespace quantifiers {
+
+
+// Helpers for dumping SAT counterexamples for the epsilon-model checker.
+// Internal linkage: these names are generic enough to collide at link time
+// if given external linkage in a codebase this size.
+namespace {
+
+
+/** Split a top-level conjunction into its conjuncts. */
+void collectConjuncts(const Node& n, std::vector<Node>& out)
+{
+  if (n.getKind() == Kind::AND)
+  {
+    for (const Node& child : n)
+    {
+      collectConjuncts(child, out);
+    }
+  }
+  else
+  {
+    out.push_back(n);
+  }
+}
+
+void writeSatQuery(const std::filesystem::path& path,
+                   const Node& query,
+                   const std::vector<Node>& skolems,
+                   const std::vector<Node>& variables)
+{
+  std::ofstream output(path, std::ios::app);
+  if (!output)
+  {
+    Warning() << "Could not append query to " << path << std::endl;
+    return;
+  }
+
+  output << ";\n; --- verification query ---\n";
+
+  // The query is over skolems; the model is over variables. Emit the mapping so
+  // the checker can rename, rather than guessing.
+  const size_t n = std::min(skolems.size(), variables.size());
+  for (size_t i = 0; i < n; ++i)
+  {
+    output << "; alias: " << skolems[i] << " = " << variables[i] << "\n";
+  }
+
+  std::vector<Node> conjuncts;
+  collectConjuncts(query, conjuncts);
+  for (const Node& c : conjuncts)
+  {
+    output << "; query-raw: " << c << "\n";
+  }
+
+  output << "; query-summary: " << conjuncts.size() << " conjunct(s), " << n
+         << " alias(es)\n";
+  output.close();
+
+  Trace("smt-debug-FINAL") << "Wrote query to " << path << " ("
+                           << conjuncts.size() << " conjuncts)" << std::endl;
+}
+
+std::string getRandomString(size_t length = 16)
+{
+  static constexpr char chars[] =
+      "0123456789"
+      "abcdefghijklmnopqrstuvwxyz"
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+  static std::random_device rd;
+  static std::mt19937 generator(rd());
+  static std::uniform_int_distribution<size_t> distribution(
+      0, sizeof(chars) - 2);
+
+  std::string result;
+  result.reserve(length);
+
+  for (size_t i = 0; i < length; ++i)
+  {
+    result += chars[distribution(generator)];
+  }
+
+  return result;
+}
+
+/** "…/query_1.smt2" -> "query_1"; anything odd -> "run". */
+std::string dumpStem(const std::string& inputPath)
+{
+  std::string stem = std::filesystem::path(inputPath).stem().string();
+  for (char& c : stem)
+  {
+    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '-' && c != '_')
+    {
+      c = '_';
+    }
+  }
+  return stem.empty() ? std::string("run") : stem;
+}
+
+/**
+ * The dump directory for THIS process, created once on first use, so every
+ * counterexample from one cvc5 invocation lands in one folder and a batch run
+ * over that folder is reproducible.
+ *
+ * Named after the input being solved: query_1.smt2 gives tmp_smt/query_1_log. If
+ * that folder already exists -- the same benchmark run twice, or two processes on
+ * the same input -- a numeric suffix is appended rather than merging into it,
+ * which would defeat the point. The loop relies on create_directory returning
+ * false for an existing directory, so the claim is atomic against a concurrent
+ * process taking the same name.
+ *
+ * Set CVC5_SAT_DUMP_DIR to relocate the parent, CVC5_SAT_DUMP_TAG to override the
+ * name (useful when the input arrives on stdin, where filename is empty).
+ */
+const std::filesystem::path& satDumpDir(const std::string& inputPath)
+{
+  namespace fs = std::filesystem;
+  static const fs::path dir = [&inputPath]() -> fs::path {
+    const char* baseEnv = std::getenv("CVC5_SAT_DUMP_DIR");
+    const fs::path parent = baseEnv != nullptr ? fs::path(baseEnv) : fs::path("tmp_smt");
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    if (ec)
+    {
+      Warning() << "Could not create " << parent << ": " << ec.message() << std::endl;
+      return fs::path(".");
+    }
+
+    const char* tag = std::getenv("CVC5_SAT_DUMP_TAG");
+    const std::string stem =
+        dumpStem(tag != nullptr ? std::string(tag) : inputPath) + "_log";
+
+    for (unsigned k = 1; k < 10000; ++k)
+    {
+      const fs::path cand =
+          parent / (k == 1 ? stem : stem + "-" + std::to_string(k));
+      if (fs::create_directory(cand, ec))
+      {
+        return cand;                    // we created it, so it is ours alone
+      }
+      if (ec)
+      {
+        Warning() << "Could not create " << cand << ": " << ec.message() << std::endl;
+        return parent;
+      }
+    }
+    return parent;                      // 10000 runs of one input: give up naming
+  }();
+  return dir;
+}
+
+std::filesystem::path writeSatModel(const std::vector<Node>& variables,
+                                    const std::vector<Node>& values,
+                                    const std::string& inputPath)
+{
+  Assert(variables.size() == values.size());
+
+  namespace fs = std::filesystem;
+  const fs::path path = satDumpDir(inputPath) / (getRandomString() + ".smt2");
+
+  std::ofstream output(path);
+  if (!output)
+  {
+    Warning() << "Could not open SAT model file: " << path << std::endl;
+    return path;
+  }
+
+  output << "; SAT counterexample model\n";
+
+  for (size_t i = 0; i < variables.size(); ++i)
+  {
+    output << "; " << variables[i] << " = " << values[i] << "\n";
+  }
+
+  output.close();
+
+  Trace("smt-debug-FINAL")
+      << "Wrote SAT model to " << path << std::endl;
+      return path;
+}
+
+}  // namespace
 
 SynthConjecture::SynthConjecture(Env& env,
                                  QuantifiersState& qs,
@@ -689,6 +878,13 @@ bool SynthConjecture::doCheck()
 
   if (r.getStatus() == Result::SAT)
   {
+    const std::filesystem::path path =
+        writeSatModel(d_innerVars, skModel, options().driver.filename);
+    if (!path.empty()) { writeSatQuery(path, query, d_innerSks, d_innerVars);
+     std::ofstream output(path, std::ios::app);
+      output << ";\n; --- candidate ---\n";
+      output << "; " << bv << "\n";
+      output.close(); }
     // we have a counterexample
     std::vector<Node> failedBuiltin;
     for (const Node& cv : candidate_values)
@@ -705,28 +901,35 @@ bool SynthConjecture::doCheck()
       
     }
    
+    Trace("witness-block")
+        << "[WB][SOURCE] verifier returned SAT counterexample\n"
+        << "  failed candidates = " << failedBuiltin << "\n"
+        << "  cex input vars    = " << d_innerVars << "\n"
+        << "  verifier skolems  = " << d_innerSks << "\n"
+        << "  cex values        = " << skModel << "\n";
+
     if (d_parentSolver != nullptr)
     {
-      //d_parentSolver->checkimpliedFailedSolution(d_quant[0][0], failedBuiltin[0]);
-      //d_parentSolver->d_impliedFailedSolutions.push_back(failedBuiltin[0]);
-      Trace("failed-debug") << "Noting failed solutions\n";
-      if (options().quantifiers.sygusGrammarForm
-          == options::SygusGrammarForm::DNF &&  options().quantifiers.sygusBounds
-          == options::SygusBounds::LB)
-      {
-            d_parentSolver->noteFailedSynthSolution(failedMap);
-      }
-      if (options().quantifiers.sygusGrammarForm
-          == options::SygusGrammarForm::CNF &&  options().quantifiers.sygusBounds
-          == options::SygusBounds::LB)
-      {
-            d_parentSolver->noteFailedSynthSolution(failedMap);
-      }
-    } else {
-       Trace("failed-debug") << "d_parentSolver is null\n";
+      Trace("witness-block")
+          << "[WB][SOURCE] forwarding failed formula + exact model to SygusSolver\n";
+      // The failed grammar terms are expressed over the original
+      // universally quantified variables (e.g. bounding_volume_a and b),
+      // not over the verifier skolems. skModel is ordered consistently with
+      // both d_innerVars and d_innerSks, so pass d_innerVars for substitution.
+      bool blockChanged = d_parentSolver->noteFailedSynthSolution(
+          failedMap, d_innerVars, skModel);
+      Trace("witness-block")
+          << "[WB][SOURCE] parent blocking grammar changed="
+          << blockChanged << "\n";
+    }
+    else
+    {
+      Trace("witness-block")
+          << "[WB][SOURCE] d_parentSolver is null; counterexample not forwarded\n";
     }
 
     Trace("smt-debug-FINAL") << skModel << "\n";
+
     return processCounterexample(skModel);
     
   }
@@ -785,6 +988,26 @@ bool SynthConjecture::doCheck()
   return true;
 }
 
+
+void SynthConjecture::noteFailedByEvaluation(
+    const std::vector<Node>& candidateValues)
+{
+  if (d_parentSolver == nullptr
+      || candidateValues.size() != d_quant[0].getNumChildren())
+  {
+    return;
+  }
+  std::map<Node, Node> failedMap;
+  for (size_t i = 0, size = candidateValues.size(); i < size; ++i)
+  {
+    failedMap[d_quant[0][i]] =
+        datatypes::utils::sygusToBuiltin(candidateValues[i], true);
+  }
+  Trace("witness-block") << "[WB][SOURCE] candidate refuted by evaluation on a "
+                            "stored counterexample point: "
+                         << failedMap << "\n";
+  d_parentSolver->noteFailedSynthSolution(failedMap, {}, {});
+}
 
 void SynthConjecture::setSygusSolver(smt::SygusSolver* ss) { 
     Trace("failed-debug") << "SynthConjecture::setSygusSolver this=" << this

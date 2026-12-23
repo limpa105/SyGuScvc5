@@ -18,6 +18,7 @@
 #ifndef CVC5__THEORY__QUANTIFIERS__SYGUS__SYGUS_ENUMERATOR_CALLBACK_H
 #define CVC5__THEORY__QUANTIFIERS__SYGUS__SYGUS_ENUMERATOR_CALLBACK_H
 
+#include <memory>
 #include <unordered_set>
 
 #include "expr/node.h"
@@ -31,6 +32,7 @@ namespace theory {
 namespace quantifiers {
 
 class ExampleEvalCache;
+class SygusDeadSubterm;
 class SygusStatistics;
 class SygusSampler;
 class TermDbSygus;
@@ -47,7 +49,7 @@ class SygusEnumeratorCallback : public SygusTermEnumeratorCallback,
                           TermDbSygus* tds = nullptr,
                           SygusStatistics* s = nullptr,
                           ExampleEvalCache* eec = nullptr);
-  virtual ~SygusEnumeratorCallback() {}
+  virtual ~SygusEnumeratorCallback();
 
 
 
@@ -65,6 +67,23 @@ class SygusEnumeratorCallback : public SygusTermEnumeratorCallback,
   void setBlockingGrammarType(const TypeNode& stn) { d_blockingGrammarStn = stn; }
 
   void setBlockingGeneratorGrammarType(const TypeNode& stn) { d_blockingGeneratorGrammarStn = stn; }
+
+  /**
+   * The sygus type of the complete candidates (the top-level enumerator's
+   * type). Needed by the dead-subterm check, which asks whether every
+   * candidate of this type that contains a given subterm is blocked.
+   */
+  void setEnumStartType(const TypeNode& stn) { d_enumStartStn = stn; }
+
+  /**
+   * Exact (printed, unrewritten) terms that are excluded even if they are in
+   * the generator grammar (CVC5_SYGUS_USELESS_ALONE). Filled by
+   * SygusSolver::blockUselessCandidate: a candidate that adds nothing to the
+   * accumulated solution can be removed from the pool entirely, so the
+   * generator exception (which only protects FAILED atoms) must not apply.
+   * Process-global so it survives subsolver restarts.
+   */
+  static std::unordered_set<std::string>& uselessTerms();
 
 
   std::vector<Node> d_smtTerms;
@@ -101,7 +120,21 @@ class SygusEnumeratorCallback : public SygusTermEnumeratorCallback,
   TypeNode d_blockingGrammarStn;
 
   TypeNode d_blockingGeneratorGrammarStn;
-  
+
+  /** see setEnumStartType */
+  TypeNode d_enumStartStn;
+  /**
+   * Dead-subterm check (CVC5_SYGUS_DEAD_SUBTERM_GENERIC), allocated on first
+   * use. See sygus_dead_subterm.h.
+   */
+  std::unique_ptr<SygusDeadSubterm> d_deadSub;
+  /**
+   * Number of consecutive top-level candidates excluded by the blocking
+   * grammar since the last one that was not. The dead-subterm check only
+   * runs once this reaches CVC5_SYGUS_DEAD_SUBTERM_STALL (default 10): while
+   * the search still finds unblocked candidates there is nothing to saturate.
+   */
+  size_t d_topBlockedRun = 0;
 };
 
 }  // namespace quantifiers

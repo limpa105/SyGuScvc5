@@ -76,6 +76,15 @@ struct CubeClauseInfo
    std::vector<Node> d_impliedFailedSolutions;
 
 
+   bool noteFailedSynthSolution(const std::map<Node, Node>& solMap,
+                             const std::vector<Node>& cexVars,
+                             const std::vector<Node>& cexValues);
+
+
+    std::map<Node, std::vector<std::map<Node, Node>>>
+    d_failedCounterexampleModels;
+
+
    Node mkClauseFromLiteralMask(const std::vector<Node>& literals,
                              uint64_t litMask);
 bool cubeMaskSatisfiesLiteral(const std::vector<Node>& atoms,
@@ -162,6 +171,48 @@ void minimizeDnfDisjuncts(std::vector<Node>& disjuncts);
   bool addRuleToBlockingNt(Node id, Node nt, Node rule);
 
   bool addImpliedPatternRules(Node id, Node sol);
+
+  /**
+   * Bound accumulation (CVC5_SYGUS_ACCUMULATE): block a VALID candidate that
+   * cannot improve the current bound S, i.e. sol => S (LB) or S => sol (UB).
+   * Adds to the top blocking nonterminal F the rules
+   *   sol, (and sol C), (and C sol), (or sol C), (or C sol).
+   * Safe for the fixpoint enumerator: every blocked cube (LB) / clause (UB)
+   * is already covered by S, and OR (LB) / AND (UB) combinations are built by
+   * the solver itself (S := S or T, resp. S := S and T).
+   */
+  bool blockUselessCandidate(Node id, Node sol);
+
+  /**
+   * Monotone lifting (CVC5_SYGUS_MONO) in the signed-summand lattice.
+   * blockingNtSigned(id, nt, +1): every term of nonterminal nt of id's
+   * blocking grammar is >= 0 under the assumptions; with sign -1: <= 0.
+   * Cached per (function, nonterminal, sign). Base rules are checked by SMT;
+   * recursive rules must be ADDs of nonterminals / base terms of that sign.
+   */
+  bool blockingNtSigned(Node id, Node nt, int sign);
+  std::map<std::tuple<Node, Node, int>, bool> d_monoSignCache;
+
+  /**
+   * The hole nonterminals for lifts: pos = a Real/Int nonterminal with a
+   * recursive ADD rule all of whose terms are >= 0 (sums of positive atoms),
+   * neg = one all of whose terms are <= 0 (sums of negated atoms). Either may
+   * be null. Blocking (+ t pos) removes the upward cone of t, (+ t neg) the
+   * downward cone, in the lattice of signed summands.
+   */
+  void pickLiftNts(Node id, Node& pos, Node& neg);
+
+  /**
+   * The two holes of the signed metric grammar's syntactic cones (see
+   * conePatterns): RP = nonempty sums of D and 1, RM = nonempty sums of D.
+   */
+  void pickConeNts(Node id, Node& RP, Node& RM);
+
+  /**
+   * Like addRuleToBlockingNt, but adds several rules and re-resolves the
+   * blocking grammar (and updates the enumerator) only once.
+   */
+  bool addRulesToBlockingNt(Node id, Node nt, const std::vector<Node>& rules);
 
 
 
@@ -265,6 +316,11 @@ void minimizeDnfDisjuncts(std::vector<Node>& disjuncts);
    * is a valid formula.
    */
   bool getSynthSolutions(std::map<Node, Node>& sol_map);
+  /**
+   * Same as getSynthSolutions, but always returns the raw candidate of the
+   * enumerator, ignoring the accumulated bound (used inside checkSynth).
+   */
+  bool getSynthSolutionsRaw(std::map<Node, Node>& sol_map);
 
   void debugPrintNewFailedSynthSolutions();
   size_t d_numPrintedFailedSols = 0;
@@ -386,6 +442,59 @@ void minimizeDnfDisjuncts(std::vector<Node>& disjuncts);
   std::vector<Node> d_callArgs;
 
   Node d_bodyAssump;
+
+  /**
+   * Bound accumulation: the bound reported to the user, which may be an
+   * OR (LB) / AND (UB) of several enumerated candidates. Null if unused.
+   */
+  Node d_reportedFn;
+  Node d_reportedSol;
+
+  /**
+   * Real-valued bounds (pred_f returns Real/Int, e.g. Bonsai's metric bounds).
+   * blockRealCandidate blocks t in the top blocking nonterminal (so every term
+   * containing t disappears) when that is safe, see sygus_solver.cpp:
+   *   LB: t failed,  UB: t covered.   Enabled by CVC5_SYGUS_REAL_BLOCK.
+   * realGrammarIsIncreasing: every term of the synthesis grammar is >= 0 under
+   * the assumptions and every recursive rule is a + (cached).
+   */
+  bool realGrammarIsIncreasing(Node fn);
+  bool blockRealCandidate(Node fn, Node t, bool failed);
+  /** Sandwich (CVC5_SYGUS_SANDWICH): is the rejected coefficient term
+   * a*DistMin + b*DistMax + c an upper (LB) / lower (UB) bound of the target
+   * for all inputs? tc is the term, used for its distance applications. */
+  bool sandwichIsOppositeBound(
+      Node fn, const Node& tc, long a, long b, long c, bool isLb);
+  std::map<Node, bool> d_realIncCache;
+
+  /**
+   * Witness-completion stopping rule (CVC5_SYGUS_WITNESS_STOP). After a bound
+   * S is accepted, build the witness W = { g := Vg } for every hidden shape g
+   * whose bounding volume Vg is visible (from is_bounding_volume(Vg, g) in the
+   * assumptions), and check with one quantifier-free query that S cannot be
+   * improved by ANY formula/term over the visible variables:
+   *   Bool lb: Phi & ~S & ~(Phi[W] & ~goal[W])   unsat
+   *   Bool ub: Phi &  S & ~(Phi[W] &  goal[W])   unsat
+   *   Real lb: Phi & ~(Phi[W] & E[W] <= S)       unsat
+   *   Real ub: Phi & ~(Phi[W] & E[W] >= S)       unsat
+   * If so, d_certifiedOptimal is set and the next check-synth-next returns
+   * infeasible.
+   */
+  bool witnessCertifiesOptimal(Node fn, Node sol);
+  /**
+   * Point witnesses (CVC5_SYGUS_WITNESS_POINT): builds the witness query with
+   * the box and tiny-shape witnesses for a topological goal, or returns null.
+   * See the comment above its definition.
+   */
+  Node pointWitnessQuery(Node phi,
+                         Node goal,
+                         Node sApp,
+                         bool isLb,
+                         const std::vector<Node>& from,
+                         const std::vector<Node>& to,
+                         std::vector<Node>& pointVars,
+                         std::vector<std::string>& names);
+  bool d_certifiedOptimal = false;
 };
 
 }  // namespace smt

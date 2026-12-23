@@ -15,6 +15,8 @@
 
 #include "theory/datatypes/sygus_datatype_utils.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <sstream>
 
 #include "expr/dtype.h"
@@ -25,6 +27,7 @@
 #include "theory/evaluator.h"
 #include "theory/rewriter.h"
 #include "theory/trust_substitutions.h"
+#include "util/rational.h"
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -113,6 +116,149 @@ struct TnNodeKeyHash
   }
 };
 
+// ---------------------------------------------------------------------------
+// AC matching of signed sums (CVC5_SYGUS_AC_MATCH).
+//
+// A term built from +, binary -, unary - is flattened into a multiset of
+// signed summands; a negated summand s is represented canonically as
+// (- 0 s). A blocking template (+ t H), t concrete and H a hole, matches a
+// term iff t's signed summands occur among the term's (multiset) and the
+// remaining summands, rebuilt as a left-nested sum of canonical summands,
+// belong to H's language. With H = sums of positive atoms this is the upward
+// cone of t, with H = sums of negated atoms the downward cone. Zero holes:
+// the multisets must be equal. Several holes or a hole nested inside a
+// summand: fall back to structural matching.
+// ---------------------------------------------------------------------------
+static bool acMatchEnabled()
+{
+  static const bool on = std::getenv("CVC5_SYGUS_AC_MATCH") != nullptr;
+  return on;
+}
+
+static Node negSummand(NodeManager* nm, const Node& s)
+{
+  // canonical negation: (- 0 x) <-> x
+  Node zero = nm->mkConstRealOrInt(s.getType(), Rational(0));
+  if (s.getKind() == Kind::SUB && s[0] == zero) return s[1];
+  if (s.getKind() == Kind::NEG) return s[0];
+  return nm->mkNode(Kind::SUB, zero, s);
+}
+
+static void flattenSigned(NodeManager* nm,
+                          const Node& n,
+                          bool negate,
+                          std::vector<Node>& out)
+{
+  Kind k = n.getKind();
+  if (k == Kind::ADD)
+  {
+    for (const Node& c : n) flattenSigned(nm, c, negate, out);
+    return;
+  }
+  if (k == Kind::SUB && n.getNumChildren() == 2)
+  {
+    Node zero = nm->mkConstRealOrInt(n.getType(), Rational(0));
+    if (n[0] != zero) flattenSigned(nm, n[0], negate, out);
+    flattenSigned(nm, n[1], !negate, out);
+    return;
+  }
+  if (k == Kind::NEG)
+  {
+    flattenSigned(nm, n[0], !negate, out);
+    return;
+  }
+  Node zero = nm->mkConstRealOrInt(n.getType(), Rational(0));
+  if (n == zero) return;  // 0 contributes nothing
+  out.push_back(negate ? negSummand(nm, n) : n);
+}
+
+static Node rebuildAdd(NodeManager* nm, const std::vector<Node>& s)
+{
+  Node r = s[0];
+  for (size_t i = 1; i < s.size(); ++i) r = nm->mkNode(Kind::ADD, r, s[i]);
+  return r;
+}
+
+static bool hasAnyHole(const Node& n, const std::unordered_set<Node>& holes)
+{
+  if (holes.find(n) != holes.end()) return true;
+  for (const Node& c : n)
+  {
+    if (hasAnyHole(c, holes)) return true;
+  }
+  return false;
+}
+
+// Returns true if handled (result in `ok`), false to fall back to the
+// structural matcher.
+static bool matchSumAC(const Node& templ,
+                       const Node& t,
+                       const std::unordered_set<Node>& holesBuiltin,
+                       std::unordered_map<Node, Node>& holeSubs,
+                       bool& ok)
+{
+  NodeManager* nm = t.getNodeManager();
+  // template: separate the hole(s) from the concrete part before flattening,
+  // so that a hole is never negated or absorbed
+  std::vector<Node> holes, tsum, usum;
+  std::vector<Node> stack{templ};
+  std::vector<Node> concreteParts;
+  // walk the template's + spine (only +, holes must be direct summands)
+  std::vector<std::pair<Node, bool>> work{{templ, false}};
+  while (!work.empty())
+  {
+    auto [cur, neg] = work.back();
+    work.pop_back();
+    if (holesBuiltin.find(cur) != holesBuiltin.end())
+    {
+      if (neg) return false;  // negated hole: structural fallback
+      holes.push_back(cur);
+      continue;
+    }
+    if (cur.getKind() == Kind::ADD)
+    {
+      for (const Node& c : cur) work.push_back({c, neg});
+      continue;
+    }
+    if (hasAnyHole(cur, holesBuiltin)) return false;
+    flattenSigned(nm, cur, neg, tsum);
+  }
+  if (holes.size() > 1) return false;
+  flattenSigned(nm, t, false, usum);
+  for (const Node& c : tsum)
+  {
+    auto it = std::find(usum.begin(), usum.end(), c);
+    if (it == usum.end())
+    {
+      ok = false;
+      return true;
+    }
+    usum.erase(it);
+  }
+  if (holes.empty())
+  {
+    ok = usum.empty();
+    return true;
+  }
+  if (usum.empty())
+  {
+    ok = false;  // the hole must take at least one summand
+    return true;
+  }
+  Node rest = rebuildAdd(nm, usum);
+  auto it = holeSubs.find(holes[0]);
+  if (it == holeSubs.end())
+  {
+    holeSubs.emplace(holes[0], rest);
+    ok = true;
+  }
+  else
+  {
+    ok = (it->second == rest);
+  }
+  return true;
+}
+
 // Match `templ` against `t`
 // - `templ` and `t` are *builtin* terms here.
 // - Only treat *hole variables* (those in `holesBuiltin`) as wildcards.
@@ -164,17 +310,39 @@ static bool matchTemplateDbg(const Node& templ,
     return ok;
   }
 
+  // Signed sums: match modulo associativity/commutativity (see matchSumAC).
+  // Trigger whenever either side is a sum (or a negation / difference): a
+  // template atom D must match the enumerator's (+ 0.0 D), and a concrete
+  // (- D 0.0) must match (- (+ 0.0 D) 0.0). Both sides are flattened modulo
+  // associativity, commutativity and 0; a negated hole falls back to the
+  // structural matcher, which recurses into the two sides of a difference.
+  auto isSumish = [](const Node& n) {
+    Kind k = n.getKind();
+    return k == Kind::ADD || k == Kind::SUB || k == Kind::NEG;
+  };
+  if (acMatchEnabled() && templ.getType().isRealOrInt()
+      && t.getType().isRealOrInt() && (isSumish(templ) || isSumish(t)))
+  {
+    bool ok = false;
+    if (matchSumAC(templ, t, holesBuiltin, holeSubs, ok))
+    {
+      dbgIndent(depth);
+      Trace("sygus-bg-mem2") << "  AC sum match -> " << ok << "\n";
+      return ok;
+    }
+  }
+
   // Structural checks
   if (templ.getKind() != t.getKind())
   {
     dbgIndent(depth);
-    Trace("sygus-bg-mem") << "  FAIL kind mismatch\n";
+    Trace("sygus-bg-mem2") << "  FAIL kind mismatch\n";
     return false;
   }
   if (templ.getNumChildren() != t.getNumChildren())
   {
     dbgIndent(depth);
-    Trace("sygus-bg-mem") << "  FAIL arity mismatch\n";
+    Trace("sygus-bg-mem2") << "  FAIL arity mismatch\n";
     return false;
   }
   // Operators must match for parameterized kinds.
@@ -184,7 +352,7 @@ static bool matchTemplateDbg(const Node& templ,
         || templ.getOperator() != t.getOperator())
     {
       dbgIndent(depth);
-      Trace("sygus-bg-mem") << "  FAIL operator mismatch\n";
+      Trace("sygus-bg-mem2") << "  FAIL operator mismatch\n";
       return false;
     }
   }
@@ -194,12 +362,12 @@ static bool matchTemplateDbg(const Node& templ,
     if (!matchTemplateDbg(templ[i], t[i], holesBuiltin, holeSubs, depth + 1))
     {
       dbgIndent(depth);
-      Trace("sygus-bg-mem") << "  FAIL child " << i << "\n";
+      Trace("sygus-bg-mem2") << "  FAIL child " << i << "\n";
       return false;
     }
   }
   dbgIndent(depth);
-  Trace("sygus-bg-mem") << "  OK\n";
+  Trace("sygus-bg-mem2") << "  OK\n";
   return true;
 }
 
@@ -238,7 +406,8 @@ static bool tryConstructorDbg(
   {
     // Build the sygus term: (APPLY_CONSTRUCTOR ctor)
     Node sz = nm->mkNode(Kind::APPLY_CONSTRUCTOR, c.getConstructor());
-    Node bt = env.getRewriter()->rewrite(sygusToBuiltin(sz, /*isExternal=*/true));
+    //Node bt = env.getRewriter()->rewrite(sygusToBuiltin(sz, /*isExternal=*/true));
+    Node bt = sygusToBuiltin(sz, /*isExternal=*/true);
     dbgIndent(depth);
     Trace("sygus-bg-mem") << "  nullary builtin=" << bt << "\n";
 
@@ -282,7 +451,8 @@ static bool tryConstructorDbg(
   }
 
   Node templS = nm->mkNode(Kind::APPLY_CONSTRUCTOR, args);
-  Node templB = env.getRewriter()->rewrite(sygusToBuiltin(templS, /*isExternal=*/true));
+  //Node templB = env.getRewriter()->rewrite(sygusToBuiltin(templS, /*isExternal=*/true));
+  Node templB = sygusToBuiltin(templS, /*isExternal=*/true);
 
   dbgIndent(depth);
   Trace("sygus-bg-mem") << "  templS=" << templS << "\n";
@@ -300,7 +470,7 @@ static bool tryConstructorDbg(
   }
 
   dbgIndent(depth);
-  Trace("sygus-bg-mem") << "  template matched; checking children obligations\n";
+  Trace("sygus-bg-mem2") << "  template matched; checking children obligations\n";
 
   // For each hole substitution, recurse with the appropriate child nonterminal.
   for (const auto& kv : holeSubs)
@@ -312,7 +482,7 @@ static bool tryConstructorDbg(
     if (itNt == holeBuiltinToChildNt.end())
     {
       dbgIndent(depth);
-      Trace("sygus-bg-mem")
+      Trace("sygus-bg-mem2")
           << "  WARNING: holeB not found in holeBuiltinToChildNt: " << holeB
           << "\n";
       return false;
@@ -320,20 +490,20 @@ static bool tryConstructorDbg(
 
     TypeNode childNt = itNt->second;
     dbgIndent(depth);
-    Trace("sygus-bg-mem") << "  recurse childNt=" << childNt
+    Trace("sygus-bg-mem2") << "  recurse childNt=" << childNt
                           << " subterm=" << subterm << "\n";
 
     if (!isBuiltinInGrammarRecDbg(env, subterm, childNt, allowVars, memo,
                                   depth + 1))
     {
       dbgIndent(depth);
-      Trace("sygus-bg-mem") << "  FAIL childNt=" << childNt << "\n";
+      Trace("sygus-bg-mem2") << "  FAIL childNt=" << childNt << "\n";
       return false;
     }
   }
 
   dbgIndent(depth);
-  Trace("sygus-bg-mem") << "  SUCCESS via constructor " << c.getName() << "\n";
+  Trace("sygus-bg-mem2") << "  SUCCESS via constructor " << c.getName() << "\n";
   return true;
 }
 

@@ -958,6 +958,9 @@ void SolverEngine::declareSynthFun(Node func,
                                    bool isInv,
                                    const std::vector<Node>& vars)
 {
+  // finishInit: without this, a file whose first command is synth-fun crashes
+  // (null theory/quantifiers engine), e.g. bench/mixed/F5_terms.
+  beginCall();
   d_sygusSolver->declareSynthFun(func, sygusType, blockingSygusType,  blockingGeneratorSygusType, isInv, vars);
 }
 

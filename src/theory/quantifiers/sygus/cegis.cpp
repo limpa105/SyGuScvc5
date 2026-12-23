@@ -15,6 +15,8 @@
 
 #include "theory/quantifiers/sygus/cegis.h"
 
+#include <cstdlib>
+
 #include "expr/node_algorithm.h"
 #include "options/base_options.h"
 #include "options/quantifiers_options.h"
@@ -230,6 +232,10 @@ bool Cegis::addEvalLemmas(const std::vector<Node>& candidates,
           d_qim.addPendingLemma(cl, InferenceId::QUANTIFIERS_SYGUS_REFINE_EVAL);
         }
         addedEvalLemmas = true;
+        if (std::getenv("CVC5_SYGUS_EVAL_FAIL") != nullptr)
+        {
+          d_parent->noteFailedByEvaluation(candidate_values);
+        }
         /* we could, but do not return here. experimentally, it is better to
           add the lemmas below as well, in parallel. */
       }
@@ -242,6 +248,10 @@ bool Cegis::addEvalLemmas(const std::vector<Node>& candidates,
         Trace("sygus-engine") << "...(actively enumerated) candidate failed "
                                  "refinement lemma evaluation."
                               << std::endl;
+        if (std::getenv("CVC5_SYGUS_EVAL_FAIL") != nullptr)
+        {
+          d_parent->noteFailedByEvaluation(candidate_values);
+        }
         return true;
       }
     }
